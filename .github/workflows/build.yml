@@ -1,0 +1,337 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 17}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Write project
+        run: |
+          mkdir -p src/main/java/my/tv/remote src/main/assets
+
+          cat > settings.gradle <<'E'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name='TVRemote'
+          E
+
+          cat > build.gradle <<'E'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'my.tv.remote'
+            compileSdk 34
+            defaultConfig { applicationId 'my.tv.remote'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          E
+
+          cat > src/main/AndroidManifest.xml <<'E'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <application android:label="TV Remote" android:usesCleartextTraffic="true" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          E
+
+          cat > src/main/java/my/tv/remote/MainActivity.java <<'E'
+          package my.tv.remote;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.security.keystore.*;
+          import android.webkit.*;
+          import java.io.*;
+          import java.net.*;
+          import java.security.*;
+          import java.security.cert.X509Certificate;
+          import java.security.interfaces.RSAPublicKey;
+          import java.util.concurrent.*;
+          import javax.net.ssl.*;
+
+          public class MainActivity extends Activity {
+            interface Job { void run() throws Exception; }
+            WebView web;
+            ExecutorService io = Executors.newSingleThreadExecutor();
+            SSLSocket ps, remote;
+            volatile OutputStream out;
+            volatile String host = "";
+            volatile boolean roku;
+
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.setWebChromeClient(new WebChromeClient());
+              web.addJavascriptInterface(this, "tv");
+              web.loadUrl("file:///android_asset/index.html");
+              setContentView(web);
+            }
+
+            void say(String s) {
+              String t = String.valueOf(s).replaceAll("['\\\\\\r\\n]", " ");
+              runOnUiThread(() -> web.evaluateJavascript("status('" + t + "')", null));
+            }
+            void go(Job j) {
+              io.execute(() -> { try { j.run(); } catch (Exception e) { say("Failed: " + e.getMessage()); } });
+            }
+
+            @JavascriptInterface public void use(String ip, boolean isRoku) {
+              host = ip; roku = isRoku;
+              go(() -> { if (roku) say("Roku " + host); else connect(); });
+            }
+
+            @JavascriptInterface public void pair(String ip) {
+              host = ip; roku = false;
+              go(() -> {
+                say("Contacting TV");
+                ps = open(6467);
+                ps.setSoTimeout(10000);
+                byte[] enc = join(num(1, 3), num(2, 6));
+                step(msg(10, msg(1, "atvremote".getBytes()), msg(2, "TV Remote".getBytes())));
+                step(msg(20, msg(1, enc), num(3, 1)));
+                step(msg(30, msg(1, enc), num(2, 1)));
+                say("Type the code shown on the TV");
+              });
+            }
+
+            @JavascriptInterface public void code(String c) {
+              go(() -> {
+                String k = c.trim();
+                if (ps == null || !k.matches("[0-9a-fA-F]{6}")) { say("Tap Show code, then enter all 6 characters"); return; }
+                RSAPublicKey a = (RSAPublicKey) keys().getCertificate("tv").getPublicKey();
+                RSAPublicKey z = (RSAPublicKey) ps.getSession().getPeerCertificates()[0].getPublicKey();
+                MessageDigest d = MessageDigest.getInstance("SHA-256");
+                for (RSAPublicKey p : new RSAPublicKey[]{a, z}) {
+                  d.update(hex(p.getModulus().toString(16)));
+                  d.update(hex(p.getPublicExponent().toString(16)));
+                }
+                d.update(hex(k.substring(2)));
+                byte[] h = d.digest();
+                if ((h[0] & 255) != Integer.parseInt(k.substring(0, 2), 16)) { say("Wrong code, try again"); return; }
+                step(msg(40, msg(1, h)));
+                ps.close(); ps = null;
+                connect();
+              });
+            }
+
+            @JavascriptInterface public void key(int k, String r) {
+              go(() -> {
+                if (host.isEmpty()) { say("Tap the gear to connect a TV"); return; }
+                if (roku) {
+                  if (r.isEmpty()) return;
+                  HttpURLConnection c = (HttpURLConnection) new URL("http://" + host + ":8060/keypress/" + r).openConnection();
+                  c.setRequestMethod("POST");
+                  c.setConnectTimeout(3000);
+                  c.setDoOutput(true);
+                  c.getOutputStream().close();
+                  if (c.getResponseCode() >= 300) say("Roku refused. Enable Control by mobile apps");
+                  c.disconnect();
+                } else if (out == null) {
+                  connect();
+                } else {
+                  send(out, msg(10, num(1, k), num(2, 3)));
+                }
+              });
+            }
+
+            @JavascriptInterface public void cast() {
+              try { startActivity(new Intent("android.settings.CAST_SETTINGS")); }
+              catch (Exception e) { say("Casting settings not available"); }
+            }
+
+            KeyStore keys() throws Exception {
+              KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+              ks.load(null);
+              if (!ks.containsAlias("tv")) {
+                KeyPairGenerator g = KeyPairGenerator.getInstance("RSA", "AndroidKeyStore");
+                g.initialize(new KeyGenParameterSpec.Builder("tv", KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_DECRYPT)
+                  .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
+                  .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1, KeyProperties.SIGNATURE_PADDING_RSA_PSS)
+                  .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE, KeyProperties.ENCRYPTION_PADDING_RSA_PKCS1)
+                  .build());
+                g.generateKeyPair();
+              }
+              return ks;
+            }
+
+            SSLSocket open(int port) throws Exception {
+              KeyManagerFactory km = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+              km.init(keys(), null);
+              SSLContext c = SSLContext.getInstance("TLS");
+              c.init(km.getKeyManagers(), new TrustManager[]{new X509TrustManager() {
+                public void checkClientTrusted(X509Certificate[] a, String s) {}
+                public void checkServerTrusted(X509Certificate[] a, String s) {}
+                public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+              }}, null);
+              Socket raw = new Socket();
+              raw.connect(new InetSocketAddress(host, port), 5000);
+              SSLSocket s = (SSLSocket) c.getSocketFactory().createSocket(raw, host, port, true);
+              s.startHandshake();
+              return s;
+            }
+
+            void connect() throws Exception {
+              out = null;
+              if (remote != null) remote.close();
+              SSLSocket s = open(6466);
+              remote = s;
+              new Thread(() -> {
+                try {
+                  InputStream in = s.getInputStream();
+                  OutputStream o = s.getOutputStream();
+                  while (true) {
+                    byte[] m = frame(in);
+                    if (get(m, 1) != null) {
+                      send(o, msg(1, num(1, 622), msg(2, num(3, 1), msg(4, "1".getBytes()), msg(5, "atvremote".getBytes()), msg(6, "1.0.0".getBytes()))));
+                    } else if (get(m, 2) != null) {
+                      send(o, msg(2, num(1, 622)));
+                      out = o;
+                      say("Connected to " + host);
+                    } else if (get(m, 8) != null) {
+                      Long v = (Long) get((byte[]) get(m, 8), 1);
+                      send(o, msg(9, num(1, v == null ? 0 : v)));
+                    }
+                  }
+                } catch (Exception e) {
+                  if (s == remote) { out = null; say("Not connected. Pair again if this repeats"); }
+                }
+              }).start();
+            }
+
+            void step(byte[] body) throws Exception {
+              send(ps.getOutputStream(), join(num(1, 2), num(2, 200), body));
+              if (!Long.valueOf(200).equals(get(frame(ps.getInputStream()), 2))) throw new IOException("TV refused pairing");
+            }
+
+            static byte[] join(byte[]... a) {
+              ByteArrayOutputStream o = new ByteArrayOutputStream();
+              for (byte[] x : a) o.write(x, 0, x.length);
+              return o.toByteArray();
+            }
+            static byte[] varint(long v) {
+              ByteArrayOutputStream o = new ByteArrayOutputStream();
+              while (v > 127) { o.write((int) (v & 127) | 128); v >>>= 7; }
+              o.write((int) v);
+              return o.toByteArray();
+            }
+            static byte[] num(int f, long v) { return join(varint(f << 3), varint(v)); }
+            static byte[] msg(int f, byte[]... p) {
+              byte[] b = join(p);
+              return join(varint(f << 3 | 2), varint(b.length), b);
+            }
+            static synchronized void send(OutputStream o, byte[] m) throws IOException {
+              o.write(join(varint(m.length), m));
+              o.flush();
+            }
+            static long read(InputStream in) throws IOException {
+              long v = 0;
+              for (int s = 0; ; s += 7) {
+                int b = in.read();
+                if (b < 0) throw new EOFException("TV closed the connection");
+                v |= (long) (b & 127) << s;
+                if (b < 128) return v;
+              }
+            }
+            static byte[] frame(InputStream in) throws IOException {
+              byte[] m = new byte[(int) read(in)];
+              new DataInputStream(in).readFully(m);
+              return m;
+            }
+            static Object get(byte[] m, int field) throws IOException {
+              InputStream in = new ByteArrayInputStream(m);
+              while (in.available() > 0) {
+                long tag = read(in);
+                Object v;
+                if ((tag & 7) == 0) v = read(in);
+                else if ((tag & 7) == 2) v = frame(in);
+                else throw new IOException("Unknown message");
+                if (tag >> 3 == field) return v;
+              }
+              return null;
+            }
+            static byte[] hex(String h) {
+              if (h.length() % 2 == 1) h = "0" + h;
+              byte[] b = new byte[h.length() / 2];
+              for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(h.substring(2 * i, 2 * i + 2), 16);
+              return b;
+            }
+          }
+          E
+
+          cat > src/main/assets/index.html <<'E'
+          <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          *{box-sizing:border-box;user-select:none;-webkit-tap-highlight-color:transparent}
+          body{margin:0;height:100vh;display:flex;flex-direction:column;justify-content:space-between;gap:8px;padding:8px;background:#101211;color:#c4ccc4;font-family:sans-serif}
+          button,input,select{font:inherit;font-size:20px;background:#1b1f1c;color:inherit;border:1px solid #262c27;border-radius:14px;min-width:48px;height:48px}
+          button:active,.on{background:#b4ee22;color:#111}
+          .row{display:flex;justify-content:space-around;align-items:center;gap:8px}
+          #name{flex:1;font-size:16px}
+          #pad{width:min(92vw,46vh);aspect-ratio:1;margin:auto;position:relative;border-radius:50%;background:#181d1a}
+          #pad button{position:absolute;background:none;border:0;width:64px;height:64px;font-size:28px}
+          #pad .ok{width:36%;height:36%;left:32%;top:32%;border-radius:50%;background:#b4ee22;color:#111}
+          .grid{display:none;grid-template-columns:repeat(3,1fr);gap:8px;margin:auto;width:80%}
+          .col{display:flex;flex-direction:column;align-items:center;gap:4px;font-size:12px}
+          #set{display:none;position:fixed;inset:0;background:#101211;padding:24px;flex-direction:column;gap:12px}
+          </style>
+          <div class="row"><button data-k="26,Power" style="color:#e44">⏻</button><span id="name">No TV connected</span><button onclick="tv.cast()">▣</button><button onclick="show(1)">⚙</button></div>
+          <div class="row"><button data-k="88,InstantReplay">⏮</button><button data-k="89,Rev">⏪</button><button data-k="126,Play">▶</button><button data-k="127,Play">⏸</button><button data-k="90,Fwd">⏩</button><button data-k="87,">⏭</button></div>
+          <div class="row"><button class="t on" onclick="tab(0)" style="flex:1">D-Pad</button><button class="t" onclick="tab(1)" style="flex:1">Touch</button><button class="t" onclick="tab(2)" style="flex:1">123</button><button onclick="kb()">⌨</button></div>
+          <div id="pad">
+          <button data-k="19,Up" style="left:calc(50% - 32px);top:0">︿</button>
+          <button data-k="20,Down" style="left:calc(50% - 32px);bottom:0">﹀</button>
+          <button data-k="21,Left" style="top:calc(50% - 32px);left:0">〈</button>
+          <button data-k="22,Right" style="top:calc(50% - 32px);right:0">〉</button>
+          <button class="ok" data-k="23,Select">OK</button></div>
+          <div class="grid" id="nums"></div>
+          <div class="row" style="justify-content:center"><button data-k="4,Back">←</button><button data-k="3,Home">⌂</button></div>
+          <div class="row">
+          <div class="col"><button data-k="24,VolumeUp">+</button>VOL<button data-k="25,VolumeDown">−</button></div>
+          <div class="col"><div class="row"><button data-k="164,VolumeMute">🔇</button><button data-k="176,Info">⚙</button><button data-k="284,Home">▦</button></div><div class="row"><button data-k="178,">⇥</button><button data-k="84,Search">🎤</button></div></div>
+          <div class="col"><button data-k="166,ChannelUp">︿</button>CH<button data-k="167,ChannelDown">﹀</button></div></div>
+          <div id="set">
+          <b>Connect a TV (same Wi-Fi)</b>
+          <select id="type"><option value="a">Android TV / Google TV</option><option value="r">Roku</option></select>
+          <input id="ip" placeholder="TV IP, e.g. 192.168.1.20" inputmode="decimal">
+          <button onclick="start()">Show code / connect Roku</button>
+          <input id="code" placeholder="6-character code from TV" maxlength="6" autocapitalize="characters">
+          <button onclick="tv.code($('code').value)">Pair</button>
+          <span id="msg"></span>
+          <button onclick="show(0)">Close</button></div>
+          <script>
+          const $=i=>document.getElementById(i);
+          const show=v=>$('set').style.display=v?'flex':'none';
+          function status(s){$('msg').textContent=$('name').textContent=s;if(s.startsWith('Connected'))show(0)}
+          function save(){localStorage.ip=$('ip').value.trim();localStorage.type=$('type').value}
+          function start(){save();if(!localStorage.ip)return status('Enter the TV IP');if(localStorage.type=='r'){tv.use(localStorage.ip,true);show(0)}else tv.pair(localStorage.ip)}
+          const press=d=>{const[k,r]=d.split(',');navigator.vibrate(20);tv.key(+k,r)};
+          document.onclick=e=>{const b=e.target.closest('[data-k]');if(b)press(b.dataset.k)};
+          let mode=0,x,y;
+          function tab(m){mode=m;document.querySelectorAll('.t').forEach((b,i)=>b.classList.toggle('on',i==m));$('pad').style.display=m<2?'block':'none';$('nums').style.display=m==2?'grid':'none';$('pad').style.touchAction='none';document.querySelectorAll('#pad button').forEach(b=>b.style.visibility=m?'hidden':'visible')}
+          $('pad').ontouchstart=e=>{x=e.touches[0].clientX;y=e.touches[0].clientY};
+          $('pad').ontouchend=e=>{if(mode!=1)return;e.preventDefault();const a=e.changedTouches[0].clientX-x,b=e.changedTouches[0].clientY-y;press(Math.max(Math.abs(a),Math.abs(b))<20?'23,Select':Math.abs(a)>Math.abs(b)?(a>0?'22,Right':'21,Left'):(b>0?'20,Down':'19,Up'))};
+          for(const n of [1,2,3,4,5,6,7,8,9,0])$('nums').innerHTML+=`<button data-k="${n+7},Lit_${n}">${n}</button>`;
+          ['#e44','#3b5','#fc3','#38e'].forEach((c,i)=>$('nums').innerHTML+=`<button data-k="${183+i}," style="color:${c}">●</button>`);
+          function kb(){for(const ch of (prompt('Type text to send')||'').toLowerCase()){const k=/[a-z]/.test(ch)?ch.charCodeAt(0)-68:/[0-9]/.test(ch)?+ch+7:ch==' '?62:ch=='.'?56:0;if(k)tv.key(k,'Lit_'+encodeURIComponent(ch))}}
+          if(localStorage.ip){$('ip').value=localStorage.ip;$('type').value=localStorage.type;tv.use(localStorage.ip,localStorage.type=='r')}else show(1);
+          </script>
+          E
+      - name: Build
+        run: gradle assembleDebug
+      - name: Release APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$GITHUB_RUN_NUMBER" build/outputs/apk/debug/*.apk -R "$GITHUB_REPOSITORY" -t "TV Remote $GITHUB_RUN_NUMBER" -n APK
